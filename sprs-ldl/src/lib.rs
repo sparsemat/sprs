@@ -520,8 +520,10 @@ where
     assert!(y_workspace.len() == mat.outer_dims());
     assert!(diag.len() == mat.outer_dims());
     assert!(
-        l_indices.iter().all(|&i| i.index() < l_data.len()),
-        "Invalid l_indices; One or more indices greater than length of l_data",
+        l_indices.iter().all(|&i| {
+            i.try_index().map_or(false, |i| i < y_workspace.len())
+        }),
+        "Invalid l_indices"
     );
     let outer_it = mat.outer_iterator_papt(perm.view());
     for (k, (_, vec)) in outer_it.enumerate() {
