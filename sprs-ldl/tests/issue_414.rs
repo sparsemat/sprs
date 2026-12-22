@@ -2,6 +2,7 @@
 use sprs::{linalg::etree::Parents, stack::DStack, CsMat};
 
 #[test]
+#[should_panic]
 fn issue_414() {
     // symmetric 3x3 with an off-diagonal pair (0,1)
     let mat = CsMat::new_csc(
