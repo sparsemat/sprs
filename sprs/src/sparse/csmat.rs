@@ -3232,6 +3232,9 @@ mod approx_impls {
         fn default_max_relative() -> N::Epsilon {
             N::default_max_relative()
         }
+        fn default_relative_epsilon() -> N::Epsilon {
+            N::default_relative_epsilon()
+        }
         fn relative_eq(
             &self,
             other: &CsMatBase<N, I, ISptr2, IS2, DS2, Iptr>,

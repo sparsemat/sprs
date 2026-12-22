@@ -1559,6 +1559,10 @@ mod approx_impls {
             N::default_max_relative()
         }
 
+        fn default_relative_epsilon() -> N::Epsilon {
+            N::default_relative_epsilon()
+        }
+
         fn relative_eq(
             &self,
             other: &CsVecBase<IS2, DS2, N, I>,
