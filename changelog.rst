@@ -3,6 +3,7 @@ Changelog
 =========
 
 - unreleased
+  - Fixed a panic in permute_rows and permute_cols with an identity permutation
 
 - 0.11.6
   - Fixed an issue where CsMat::set modified wrong entry
