@@ -303,7 +303,7 @@ where
     Iptr: SpIndex,
 {
     assert!(mat.outer_dims() == perm.dim());
-    if mat.rows() == 0 || mat.cols() == 0 {
+    if perm.is_identity() || mat.rows() == 0 || mat.cols() == 0 {
         return mat.to_owned();
     }
 
@@ -359,7 +359,7 @@ where
     Iptr: SpIndex,
 {
     assert!(mat.inner_dims() == perm.dim());
-    if mat.rows() == 0 || mat.cols() == 0 {
+    if perm.is_identity() || mat.rows() == 0 || mat.cols() == 0 {
         return mat.to_owned();
     }
 
@@ -770,6 +770,23 @@ mod test {
             perm.view(),
         );
         assert_eq!(atqt_expected.to_dense(), atq.transpose_view().to_dense());
+    }
+
+    #[test]
+    fn permute_identity() {
+        // | 1 0 2 |
+        // | 0 3 0 |
+        let csr =
+            CsMat::new((2, 3), vec![0, 2, 3], vec![0, 2, 1], vec![1, 2, 3]);
+        let csc = csr.to_csc();
+
+        let rows = super::PermOwned::identity(2);
+        assert_eq!(csr, super::permute_rows(csr.view(), rows.view()));
+        assert_eq!(csc, super::permute_rows(csc.view(), rows.view()));
+
+        let cols = super::PermOwned::identity(3);
+        assert_eq!(csr, super::permute_cols(csr.view(), cols.view()));
+        assert_eq!(csc, super::permute_cols(csc.view(), cols.view()));
     }
 
     #[test]
