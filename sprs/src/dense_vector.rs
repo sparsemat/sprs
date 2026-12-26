@@ -26,6 +26,14 @@ pub trait DenseVector: seal::Sealed {
 
     /// Copies this vector into an owned version
     fn to_owned(&self) -> Self::Owned;
+
+    /// Returns the underlying contiguous slice if the dense vector is stored
+    /// contiguously in memory.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn as_contiguous_slice(&self) -> Option<&[Self::Scalar]> {
+        None
+    }
 }
 
 impl<N: Zero + Clone> DenseVector for [N] {
@@ -47,6 +55,11 @@ impl<N: Zero + Clone> DenseVector for [N] {
 
     fn to_owned(&self) -> Self::Owned {
         self.to_vec()
+    }
+
+    #[inline(always)]
+    fn as_contiguous_slice(&self) -> Option<&[N]> {
+        Some(self)
     }
 }
 
@@ -70,6 +83,11 @@ impl<'a, N: 'a + Zero + Clone> DenseVector for &'a [N] {
     fn to_owned(&self) -> Self::Owned {
         self.to_vec()
     }
+
+    #[inline(always)]
+    fn as_contiguous_slice(&self) -> Option<&[N]> {
+        Some(self)
+    }
 }
 
 impl<'a, N: 'a + Zero + Clone> DenseVector for &'a mut [N] {
@@ -91,6 +109,11 @@ impl<'a, N: 'a + Zero + Clone> DenseVector for &'a mut [N] {
 
     fn to_owned(&self) -> Self::Owned {
         self.to_vec()
+    }
+
+    #[inline(always)]
+    fn as_contiguous_slice(&self) -> Option<&[N]> {
+        Some(self)
     }
 }
 
@@ -114,6 +137,11 @@ impl<N: Zero + Clone> DenseVector for Vec<N> {
     fn to_owned(&self) -> Self::Owned {
         self.clone()
     }
+
+    #[inline(always)]
+    fn as_contiguous_slice(&self) -> Option<&[N]> {
+        Some(self.as_slice())
+    }
 }
 
 impl<'a, N: 'a + Zero + Clone> DenseVector for &'a Vec<N> {
@@ -136,6 +164,11 @@ impl<'a, N: 'a + Zero + Clone> DenseVector for &'a Vec<N> {
     fn to_owned(&self) -> Self::Owned {
         (*self).clone()
     }
+
+    #[inline(always)]
+    fn as_contiguous_slice(&self) -> Option<&[N]> {
+        Some(self.as_slice())
+    }
 }
 
 impl<'a, N: 'a + Zero + Clone> DenseVector for &'a mut Vec<N> {
@@ -157,6 +190,11 @@ impl<'a, N: 'a + Zero + Clone> DenseVector for &'a mut Vec<N> {
 
     fn to_owned(&self) -> Self::Owned {
         (**self).clone()
+    }
+
+    #[inline(always)]
+    fn as_contiguous_slice(&self) -> Option<&[N]> {
+        Some(self.as_slice())
     }
 }
 
@@ -184,6 +222,11 @@ where
     fn to_owned(&self) -> Self::Owned {
         self.to_owned()
     }
+
+    #[inline(always)]
+    fn as_contiguous_slice(&self) -> Option<&[N]> {
+        self.as_slice()
+    }
 }
 
 impl<'a, N, S> DenseVector for &'a ArrayBase<S, Ix1>
@@ -209,6 +252,11 @@ where
 
     fn to_owned(&self) -> Self::Owned {
         ArrayBase::to_owned(self)
+    }
+
+    #[inline(always)]
+    fn as_contiguous_slice(&self) -> Option<&[N]> {
+        self.as_slice()
     }
 }
 
@@ -236,6 +284,11 @@ where
     fn to_owned(&self) -> Self::Owned {
         ArrayBase::to_owned(self)
     }
+
+    #[inline(always)]
+    fn as_contiguous_slice(&self) -> Option<&[N]> {
+        self.as_slice()
+    }
 }
 
 /// Trait for dense vectors that can be modified, useful for expressing
@@ -250,12 +303,25 @@ pub trait DenseVectorMut: DenseVector {
     ///
     /// If the index is out of bounds
     fn index_mut(&mut self, idx: usize) -> &mut Self::Scalar;
+
+    /// Returns the underlying contiguous mutable slice if the dense vector is
+    /// stored contiguously in memory.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn as_contiguous_slice_mut(&mut self) -> Option<&mut [Self::Scalar]> {
+        None
+    }
 }
 
 impl<N: Zero + Clone> DenseVectorMut for [N] {
     #[inline(always)]
     fn index_mut(&mut self, idx: usize) -> &mut N {
         &mut self[idx]
+    }
+
+    #[inline(always)]
+    fn as_contiguous_slice_mut(&mut self) -> Option<&mut [N]> {
+        Some(self)
     }
 }
 
@@ -264,6 +330,11 @@ impl<'a, N: 'a + Zero + Clone> DenseVectorMut for &'a mut [N] {
     fn index_mut(&mut self, idx: usize) -> &mut N {
         &mut self[idx]
     }
+
+    #[inline(always)]
+    fn as_contiguous_slice_mut(&mut self) -> Option<&mut [N]> {
+        Some(self)
+    }
 }
 
 impl<N: Zero + Clone> DenseVectorMut for Vec<N> {
@@ -271,12 +342,22 @@ impl<N: Zero + Clone> DenseVectorMut for Vec<N> {
     fn index_mut(&mut self, idx: usize) -> &mut N {
         &mut self[idx]
     }
+
+    #[inline(always)]
+    fn as_contiguous_slice_mut(&mut self) -> Option<&mut [N]> {
+        Some(self.as_mut_slice())
+    }
 }
 
 impl<'a, N: 'a + Zero + Clone> DenseVectorMut for &'a mut Vec<N> {
     #[inline(always)]
     fn index_mut(&mut self, idx: usize) -> &mut N {
         &mut self[idx]
+    }
+
+    #[inline(always)]
+    fn as_contiguous_slice_mut(&mut self) -> Option<&mut [N]> {
+        Some(self.as_mut_slice())
     }
 }
 
@@ -289,6 +370,11 @@ where
     fn index_mut(&mut self, idx: usize) -> &mut N {
         &mut self[[idx]]
     }
+
+    #[inline(always)]
+    fn as_contiguous_slice_mut(&mut self) -> Option<&mut [N]> {
+        self.as_slice_mut()
+    }
 }
 
 impl<'a, N, S> DenseVectorMut for &'a mut ArrayBase<S, Ix1>
@@ -299,6 +385,11 @@ where
     #[inline(always)]
     fn index_mut(&mut self, idx: usize) -> &mut N {
         &mut self[[idx]]
+    }
+
+    #[inline(always)]
+    fn as_contiguous_slice_mut(&mut self) -> Option<&mut [N]> {
+        self.as_slice_mut()
     }
 }
 

@@ -98,6 +98,64 @@ pub fn mul_acc_mat_vec_csc<N, I, Iptr, V, VRes, A, B>(
     }
 }
 
+/// Contiguous-slice CSR matrix-vector multiply-accumulate (`y += A * x`) fast
+/// path, shared by [`mul_acc_mat_vec_csr`] and [`csr_mulacc_dense_colmaj`].
+///
+/// Relies on the `CsMat` structural invariant documented on
+/// [`CsMatBase::new_unchecked`]: `indptr` has length `rows + 1` with monotone
+/// offsets within `0..=nnz`, `indices.len() == data.len() == nnz`, and every
+/// column index is strictly less than `mat.cols() == in_slice.len()`.
+#[inline]
+fn mul_acc_mat_vec_csr_slices<N, A, B, I, Iptr>(
+    mat: &CsMatViewI<A, I, Iptr>,
+    in_slice: &[B],
+    res_slice: &mut [N],
+) where
+    N: crate::MulAcc<A, B>,
+    I: SpIndex,
+    Iptr: SpIndex,
+{
+    debug_assert_eq!(mat.cols(), in_slice.len());
+    debug_assert_eq!(mat.rows(), res_slice.len());
+    debug_assert!(mat.is_csr());
+
+    let indptr = mat.indptr();
+    let indptr_raw = indptr.raw_storage();
+    let indices = mat.indices();
+    let data = mat.data();
+    let nrows = mat.rows();
+
+    if nrows == 0 {
+        return;
+    }
+
+    assert_eq!(indptr_raw.len(), nrows + 1);
+    assert_eq!(indices.len(), data.len());
+
+    let offset = indptr_raw[0].index_unchecked();
+    let nnz = indices.len();
+
+    for (row, tv) in res_slice.iter_mut().enumerate() {
+        // SAFETY: `indptr_raw.len() == nrows + 1 == res_slice.len() + 1` by
+        // `CsMat` structural invariants.
+        let start =
+            unsafe { indptr_raw.get_unchecked(row).index_unchecked() } - offset;
+        let end =
+            unsafe { indptr_raw.get_unchecked(row + 1).index_unchecked() }
+                - offset;
+        debug_assert!(start <= end && end <= nnz);
+
+        // SAFETY: `start <= end <= nnz == indices.len() == data.len()`, and
+        // every column index is `< ncols == in_slice.len()` by `CsMat`
+        // structural invariants.
+        unsafe {
+            let row_indices = indices.get_unchecked(start..end);
+            let row_data = data.get_unchecked(start..end);
+            tv.mul_acc_csr_row_unchecked(row_indices, row_data, in_slice);
+        }
+    }
+}
+
 /// Multiply a sparse CSR matrix with a dense vector and accumulate the result
 /// into another dense vector
 pub fn mul_acc_mat_vec_csr<N, A, B, I, Iptr, V, VRes>(
@@ -117,10 +175,17 @@ pub fn mul_acc_mat_vec_csr<N, A, B, I, Iptr, V, VRes>(
     );
     assert!(mat.is_csr(), "Storage mismatch");
 
+    if let (Some(in_slice), Some(res_slice)) = (
+        in_vec.as_contiguous_slice(),
+        res_vec.as_contiguous_slice_mut(),
+    ) {
+        mul_acc_mat_vec_csr_slices(&mat, in_slice, res_slice);
+        return;
+    }
+
     for (row_ind, vec) in mat.outer_iterator().enumerate() {
         let tv = res_vec.index_mut(row_ind);
         for (col_ind, mtx_elem) in vec.iter() {
-            // TODO: unsafe access to value? needs bench
             tv.mul_acc(mtx_elem, in_vec.index(col_ind));
         }
     }
@@ -287,11 +352,17 @@ pub fn csr_mulacc_dense_colmaj<'a, N, A, B, I, Iptr>(
 
     let axis1 = Axis(1);
     for (mut ocol, rcol) in out.axis_iter_mut(axis1).zip(rhs.axis_iter(axis1)) {
-        for (orow, lrow) in lhs.outer_iterator().enumerate() {
-            let oval = &mut ocol[[orow]];
-            for (rrow, lval) in lrow.iter() {
-                let rval = &rcol[[rrow]];
-                oval.mul_acc(lval, rval);
+        if let (Some(rslice), Some(oslice)) =
+            (rcol.as_slice(), ocol.as_slice_mut())
+        {
+            mul_acc_mat_vec_csr_slices(&lhs, rslice, oslice);
+        } else {
+            for (orow, lrow) in lhs.outer_iterator().enumerate() {
+                let oval = &mut ocol[[orow]];
+                for (rrow, lval) in lrow.iter() {
+                    let rval = &rcol[[rrow]];
+                    oval.mul_acc(lval, rval);
+                }
             }
         }
     }
@@ -689,5 +760,217 @@ mod test {
                 assert_close(test.view(), truth.view());
             }
         }
+    }
+
+    #[test]
+    fn mul_csr_vec_row_lengths_and_accumulate() {
+        let ncols = 40;
+        let row_lens =
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 33];
+        let mut indptr = Vec::with_capacity(row_lens.len() + 1);
+        let mut indices = Vec::new();
+        let mut data = Vec::new();
+        indptr.push(0_usize);
+        for (r, &len) in row_lens.iter().enumerate() {
+            let mut row_cols = Vec::with_capacity(len);
+            let mut col = (r * 7) % ncols;
+            while row_cols.len() < len {
+                if !row_cols.contains(&col) {
+                    row_cols.push(col);
+                }
+                col = (col + 3) % ncols;
+            }
+            row_cols.sort_unstable();
+            indices.extend_from_slice(&row_cols);
+            for k in 0..len {
+                // Dyadic values so 4-way and sequential match exactly
+                let v = ((k as i32) - (r as i32) + 3) as f64 * 0.25;
+                data.push(v);
+            }
+            indptr.push(indices.len());
+        }
+
+        let mat =
+            CsMatView::new((row_lens.len(), ncols), &indptr, &indices, &data);
+        let x: Vec<f64> = (0..ncols).map(|i| (i as f64 - 11.0) * 0.5).collect();
+        let y0: Vec<f64> = (0..row_lens.len())
+            .map(|i| (i as f64 + 1.0) * 0.125)
+            .collect();
+
+        // Exact reference computed sequentially
+        let mut expected = y0.clone();
+        for (r, row) in mat.outer_iterator().enumerate() {
+            for (c, &v) in row.iter() {
+                expected[r] += v * x[c];
+            }
+        }
+
+        // Contiguous slice path (usize)
+        let mut y_slice = y0.clone();
+        mul_acc_mat_vec_csr(mat, x.as_slice(), &mut y_slice);
+        assert_eq!(y_slice, expected);
+
+        // u32 index & indptr path
+        let indptr_u32: Vec<u32> = indptr.iter().map(|&v| v as u32).collect();
+        let indices_u32: Vec<u32> = indices.iter().map(|&v| v as u32).collect();
+        let mat_u32 = CsMatViewI::new(
+            (row_lens.len(), ncols),
+            &indptr_u32,
+            &indices_u32,
+            &data,
+        );
+        let mut y_u32 = y0.clone();
+        mul_acc_mat_vec_csr(mat_u32, &x, &mut y_u32);
+        assert_eq!(y_u32, expected);
+
+        // f32 path
+        let data_f32: Vec<f32> = data.iter().map(|&v| v as f32).collect();
+        let x_f32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+        let mut y_f32: Vec<f32> = y0.iter().map(|&v| v as f32).collect();
+        let mat_f32 = CsMatView::new(
+            (row_lens.len(), ncols),
+            &indptr,
+            &indices,
+            &data_f32,
+        );
+        mul_acc_mat_vec_csr(mat_f32, x_f32.as_slice(), &mut y_f32);
+        for (got, &exp) in y_f32.iter().zip(expected.iter()) {
+            assert_eq!(*got, exp as f32);
+        }
+
+        // `&CsMat * &Array1` (exercises csr_mulacc_dense_colmaj)
+        let mat_owned = mat.to_owned();
+        let x_arr = Array::from_vec(x.clone());
+        let y_mul = &mat_owned * &x_arr;
+        for (r, (&got, &exp)) in y_mul.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(got, exp - y0[r]);
+        }
+
+        // Non-contiguous strided ndarray views (exercises fallback path)
+        let mut x_strided_buf = Vec::with_capacity(ncols * 2);
+        for &v in &x {
+            x_strided_buf.push(v);
+            x_strided_buf.push(999.0);
+        }
+        let x_strided_arr = Array::from_vec(x_strided_buf);
+        let x_strided = x_strided_arr.slice(s![..;2]);
+        let mut y_strided_buf = Vec::with_capacity(row_lens.len() * 2);
+        for &v in &y0 {
+            y_strided_buf.push(v);
+            y_strided_buf.push(-777.0);
+        }
+        let mut y_strided_arr = Array::from_vec(y_strided_buf);
+        mul_acc_mat_vec_csr(mat, x_strided, y_strided_arr.slice_mut(s![..;2]));
+        for (r, &exp) in expected.iter().enumerate() {
+            assert_eq!(y_strided_arr[r * 2], exp);
+            assert_eq!(y_strided_arr[r * 2 + 1], -777.0);
+        }
+    }
+
+    #[test]
+    fn mul_csr_vec_sliced_outer_and_empty() {
+        let indptr: &[usize] = &[0, 2, 2, 11, 20, 21];
+        let indices: &[usize] = &[
+            0, 3, // row 0 (len 2)
+            // row 1 (len 0)
+            0, 1, 2, 3, 4, 5, 6, 7, 8, // row 2 (len 9: 4-way + tail)
+            1, 2, 3, 4, 5, 6, 7, 8, 9, // row 3 (len 9: 4-way + tail)
+            4, // row 4 (len 1)
+        ];
+        let data: &[f64] = &[
+            1.0, 2.0, // row 0
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, // row 2
+            -1.0, 2.0, -3.0, 4.0, -5.0, 6.0, -7.0, 8.0, -9.0, // row 3
+            5.0,  // row 4
+        ];
+        let mat = CsMatView::new((5, 10), indptr, indices, data);
+        let sliced = mat.slice_outer(1..4); // indptr offset != 0!
+        let x: Vec<f64> = (1..=10).map(|v| v as f64).collect();
+        let mut y = vec![0.5, -1.5, 2.5];
+        mul_acc_mat_vec_csr(sliced, x.as_slice(), &mut y);
+
+        let mut expected = vec![0.5, -1.5, 2.5];
+        for (r, row) in sliced.outer_iterator().enumerate() {
+            for (c, &v) in row.iter() {
+                expected[r] += v * x[c];
+            }
+        }
+        assert_eq!(y, expected);
+
+        // Empty 0-row matrix
+        let empty = CsMatView::<f64>::new((0, 5), &[0], &[], &[]);
+        let mut y_empty: Vec<f64> = vec![];
+        mul_acc_mat_vec_csr(empty, &[1.0; 5][..], &mut y_empty);
+        assert!(y_empty.is_empty());
+    }
+
+    #[test]
+    fn mul_csr_vec_custom_mul_acc_preserves_order() {
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        struct OrderedAcc(Vec<(i32, i32)>);
+
+        impl std::ops::Add for OrderedAcc {
+            type Output = Self;
+            fn add(mut self, mut rhs: Self) -> Self {
+                self.0.append(&mut rhs.0);
+                self
+            }
+        }
+
+        impl num_traits::Zero for OrderedAcc {
+            fn zero() -> Self {
+                Self(Vec::new())
+            }
+            fn is_zero(&self) -> bool {
+                self.0.is_empty()
+            }
+        }
+
+        impl crate::MulAcc<i32, i32> for OrderedAcc {
+            fn mul_acc(&mut self, a: &i32, b: &i32) {
+                self.0.push((*a, *b));
+            }
+        }
+
+        let indptr: &[usize] = &[0, 9];
+        let indices: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let data: &[i32] = &[10, 20, 30, 40, 50, 60, 70, 80, 90];
+        let mat = CsMatView::new((1, 9), indptr, indices, data);
+        let x: &[i32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let mut y = vec![OrderedAcc::default()];
+        mul_acc_mat_vec_csr(mat, x, &mut y);
+        let expected: Vec<(i32, i32)> =
+            data.iter().copied().zip(x.iter().copied()).collect();
+        assert_eq!(y[0].0, expected);
+    }
+
+    #[test]
+    fn mul_csr_dense_colmaj_wide_rows_and_strided() {
+        let ncols = 16;
+        let nrows = 4;
+        let indptr: &[usize] = &[0, 12, 12, 25, 28];
+        let indices: &[usize] = &[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, // row 0: 12
+            // row 1: 0
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, // row 2: 13
+            2, 7, 14, // row 3: 3
+        ];
+        let data: Vec<f64> =
+            (0..28).map(|i| ((i as i32) - 10) as f64 * 0.5).collect();
+        let mat = CsMatView::new((nrows, ncols), indptr, indices, &data);
+
+        // Column-major (contiguous columns -> fast path)
+        let rhs_f = Array2::from_shape_fn((ncols, 3).f(), |(i, j)| {
+            ((i + j * 3) as f64) * 0.25
+        });
+        let mut out_f = Array2::<f64>::zeros((nrows, 3).f());
+        super::csr_mulacc_dense_colmaj(mat, rhs_f.view(), out_f.view_mut());
+
+        // Row-major (non-contiguous columns -> fallback path)
+        let rhs_c = rhs_f.to_owned();
+        let mut out_c = Array2::<f64>::zeros((nrows, 3));
+        super::csr_mulacc_dense_colmaj(mat, rhs_c.view(), out_c.view_mut());
+
+        assert_eq!(out_f, out_c);
     }
 }
