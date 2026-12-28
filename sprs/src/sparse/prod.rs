@@ -500,6 +500,23 @@ mod test {
     }
 
     #[test]
+    fn sparse_dot_strided_dense_view() {
+        let a = CsMat::new(
+            (3, 3),
+            vec![0, 2, 2, 3],
+            vec![0, 2, 1],
+            vec![1., 2., -1.],
+        );
+        let b =
+            arr2(&[[99., 1., 99., 2.], [99., 3., 99., 4.], [99., 5., 99., 6.]]);
+        let view = b.slice(s![..;-1, 1..;2]);
+        let expected = arr2(&[[7., 10.], [0., 0.], [-3., -4.]]);
+
+        assert_eq!(a.dot(&view), expected);
+        assert_eq!(a.to_csc().dot(&view), expected);
+    }
+
+    #[test]
     fn mul_csr_dense_rowmaj() {
         let a: Array2<f64> = Array::eye(3);
         let e: CsMat<f64> = CsMat::eye(3);
