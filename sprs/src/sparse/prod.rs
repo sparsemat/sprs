@@ -183,6 +183,96 @@ where
     res
 }
 
+#[inline(always)]
+fn axpy_slice<N, A, B>(out: &mut [N], lval: &A, rhs: &[B])
+where
+    N: crate::MulAcc<A, B>,
+{
+    for (oval, rval) in out.iter_mut().zip(rhs.iter()) {
+        oval.mul_acc(lval, rval);
+    }
+}
+
+#[inline(always)]
+fn axpy_slice_4<N, A, B>(out: &mut [N], vals: [&A; 4], rows: [&[B]; 4])
+where
+    N: crate::MulAcc<A, B>,
+{
+    let [v0, v1, v2, v3] = vals;
+    let [r0, r1, r2, r3] = rows;
+    for ((((oval, x0), x1), x2), x3) in out
+        .iter_mut()
+        .zip(r0.iter())
+        .zip(r1.iter())
+        .zip(r2.iter())
+        .zip(r3.iter())
+    {
+        oval.mul_acc(v0, x0);
+        oval.mul_acc(v1, x1);
+        oval.mul_acc(v2, x2);
+        oval.mul_acc(v3, x3);
+    }
+}
+
+#[inline(always)]
+fn csr_mulacc_dense_rowmaj_slices<N, A, B, I, Iptr>(
+    lhs: CsMatViewI<A, I, Iptr>,
+    rhs_slice: &[B],
+    out_slice: &mut [N],
+    ncols: usize,
+) where
+    N: crate::MulAcc<A, B>,
+    I: SpIndex,
+    Iptr: SpIndex,
+{
+    for (line, oline) in
+        lhs.outer_iterator().zip(out_slice.chunks_exact_mut(ncols))
+    {
+        let (ind_chunks, ind_rem) = line.indices().as_chunks::<4>();
+        let (val_chunks, val_rem) = line.data().as_chunks::<4>();
+        for ([i0, i1, i2, i3], [v0, v1, v2, v3]) in
+            ind_chunks.iter().zip(val_chunks.iter())
+        {
+            let s0 = i0.index_unchecked() * ncols;
+            let s1 = i1.index_unchecked() * ncols;
+            let s2 = i2.index_unchecked() * ncols;
+            let s3 = i3.index_unchecked() * ncols;
+            axpy_slice_4(
+                oline,
+                [v0, v1, v2, v3],
+                [
+                    &rhs_slice[s0..s0 + ncols],
+                    &rhs_slice[s1..s1 + ncols],
+                    &rhs_slice[s2..s2 + ncols],
+                    &rhs_slice[s3..s3 + ncols],
+                ],
+            );
+        }
+        for (col_ind, lval) in ind_rem.iter().zip(val_rem.iter()) {
+            let start = col_ind.index_unchecked() * ncols;
+            axpy_slice(oline, lval, &rhs_slice[start..start + ncols]);
+        }
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "avx2")
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn csr_mulacc_dense_rowmaj_slices_avx2<N, A, B, I, Iptr>(
+    lhs: CsMatViewI<A, I, Iptr>,
+    rhs_slice: &[B],
+    out_slice: &mut [N],
+    ncols: usize,
+) where
+    N: crate::MulAcc<A, B>,
+    I: SpIndex,
+    Iptr: SpIndex,
+{
+    csr_mulacc_dense_rowmaj_slices(lhs, rhs_slice, out_slice, ncols);
+}
+
 /// CSR-dense rowmaj multiplication
 ///
 /// Performs better if rhs has a decent number of colums.
@@ -200,17 +290,79 @@ pub fn csr_mulacc_dense_rowmaj<'a, N, A, B, I, Iptr>(
     assert_eq!(rhs.shape()[1], out.shape()[1], "Dimension mismatch");
     assert!(lhs.is_csr(), "Storage mismatch");
 
+    let ncols = rhs.shape()[1];
+    if ncols == 0 {
+        return;
+    }
+    if let (Some(rhs_slice), Some(out_slice)) =
+        (rhs.as_slice(), out.as_slice_mut())
+    {
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            not(target_feature = "avx2")
+        ))]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: `avx2` support was just verified at runtime.
+            unsafe {
+                csr_mulacc_dense_rowmaj_slices_avx2(
+                    lhs, rhs_slice, out_slice, ncols,
+                );
+            }
+            return;
+        }
+        csr_mulacc_dense_rowmaj_slices(lhs, rhs_slice, out_slice, ncols);
+        return;
+    }
+
     let axis0 = Axis(0);
     for (line, mut oline) in lhs.outer_iterator().zip(out.axis_iter_mut(axis0))
     {
         for (col_ind, lval) in line.iter() {
             let rline = rhs.row(col_ind);
-            // TODO: call an axpy primitive to benefit from vectorisation?
             for (oval, rval) in oline.iter_mut().zip(rline.iter()) {
                 oval.mul_acc(lval, rval);
             }
         }
     }
+}
+
+#[inline(always)]
+fn csc_mulacc_dense_rowmaj_slices<N, A, B, I, Iptr>(
+    lhs: CsMatViewI<A, I, Iptr>,
+    rhs_slice: &[B],
+    out_slice: &mut [N],
+    ncols: usize,
+) where
+    N: crate::MulAcc<A, B>,
+    I: SpIndex,
+    Iptr: SpIndex,
+{
+    for (lcol, rline) in lhs.outer_iterator().zip(rhs_slice.chunks_exact(ncols))
+    {
+        for (orow, lval) in lcol.iter() {
+            let start = orow * ncols;
+            let oline = &mut out_slice[start..start + ncols];
+            axpy_slice(oline, lval, rline);
+        }
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "avx2")
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn csc_mulacc_dense_rowmaj_slices_avx2<N, A, B, I, Iptr>(
+    lhs: CsMatViewI<A, I, Iptr>,
+    rhs_slice: &[B],
+    out_slice: &mut [N],
+    ncols: usize,
+) where
+    N: crate::MulAcc<A, B>,
+    I: SpIndex,
+    Iptr: SpIndex,
+{
+    csc_mulacc_dense_rowmaj_slices(lhs, rhs_slice, out_slice, ncols);
 }
 
 /// CSC-dense rowmaj multiplication
@@ -229,6 +381,30 @@ pub fn csc_mulacc_dense_rowmaj<'a, N, A, B, I, Iptr>(
     assert_eq!(lhs.rows(), out.shape()[0], "Dimension mismatch");
     assert_eq!(rhs.shape()[1], out.shape()[1], "Dimension mismatch");
     assert!(lhs.is_csc(), "Storage mismatch");
+
+    let ncols = rhs.shape()[1];
+    if ncols == 0 {
+        return;
+    }
+    if let (Some(rhs_slice), Some(out_slice)) =
+        (rhs.as_slice(), out.as_slice_mut())
+    {
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            not(target_feature = "avx2")
+        ))]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: `avx2` support was just verified at runtime.
+            unsafe {
+                csc_mulacc_dense_rowmaj_slices_avx2(
+                    lhs, rhs_slice, out_slice, ncols,
+                );
+            }
+            return;
+        }
+        csc_mulacc_dense_rowmaj_slices(lhs, rhs_slice, out_slice, ncols);
+        return;
+    }
 
     for (lcol, rline) in lhs.outer_iterator().zip(rhs.outer_iter()) {
         for (orow, lval) in lcol.iter() {
@@ -689,5 +865,265 @@ mod test {
                 assert_close(test.view(), truth.view());
             }
         }
+    }
+
+    fn naive_csr_rowmaj(
+        lhs: CsMatView<f64>,
+        rhs: ArrayView<f64, Ix2>,
+        mut out: ArrayViewMut<f64, Ix2>,
+    ) {
+        for (line, mut oline) in
+            lhs.outer_iterator().zip(out.axis_iter_mut(Axis(0)))
+        {
+            for (col_ind, lval) in line.iter() {
+                let rline = rhs.row(col_ind);
+                for (oval, rval) in oline.iter_mut().zip(rline.iter()) {
+                    *oval += lval * rval;
+                }
+            }
+        }
+    }
+
+    fn naive_csc_rowmaj(
+        lhs: CsMatView<f64>,
+        rhs: ArrayView<f64, Ix2>,
+        mut out: ArrayViewMut<f64, Ix2>,
+    ) {
+        for (lcol, rline) in lhs.outer_iterator().zip(rhs.outer_iter()) {
+            for (orow, lval) in lcol.iter() {
+                let mut oline = out.row_mut(orow);
+                for (oval, rval) in oline.iter_mut().zip(rline.iter()) {
+                    *oval += lval * rval;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rowmaj_slice_fast_path_bit_exact_across_shapes() {
+        let nrows = 18;
+        let ninner = 18;
+        let mut indptr = Vec::with_capacity(nrows + 1);
+        let mut indices = Vec::new();
+        let mut data = Vec::new();
+        indptr.push(0usize);
+        for row in 0..nrows {
+            // Row `row` has exactly `row` nonzeros (0..=17), exercising every
+            // residue mod 4 in `axpy_slice_4` plus the scalar tail.
+            for k in 0..row {
+                indices.push(k);
+                let val = ((row * 17 + k * 7 + 3) as f64) / 32.0 - 1.5;
+                data.push(val);
+            }
+            indptr.push(indices.len());
+        }
+        let csr = CsMat::new((nrows, ninner), indptr, indices, data);
+        let csc = csr.to_csc();
+
+        for &ncols in &[0usize, 1, 3, 4, 7, 8, 9, 15, 16, 31, 32, 33] {
+            let rhs_vals: Vec<f64> = (0..ninner * ncols)
+                .map(|i| ((i * 13 + 5) % 97) as f64 / 16.0 - 3.0)
+                .collect();
+            let rhs =
+                Array2::from_shape_vec((ninner, ncols), rhs_vals).unwrap();
+            let init_vals: Vec<f64> = (0..nrows * ncols)
+                .map(|i| ((i * 11 + 1) % 41) as f64 / 8.0 - 2.0)
+                .collect();
+            let init =
+                Array2::from_shape_vec((nrows, ncols), init_vals).unwrap();
+
+            let mut out_csr = init.clone();
+            let mut ref_csr = init.clone();
+            super::csr_mulacc_dense_rowmaj(
+                csr.view(),
+                rhs.view(),
+                out_csr.view_mut(),
+            );
+            naive_csr_rowmaj(csr.view(), rhs.view(), ref_csr.view_mut());
+            assert!(
+                out_csr
+                    .iter()
+                    .zip(ref_csr.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "CSR mismatch at ncols={ncols}"
+            );
+
+            let mut out_csc = init.clone();
+            let mut ref_csc = init.clone();
+            super::csc_mulacc_dense_rowmaj(
+                csc.view(),
+                rhs.view(),
+                out_csc.view_mut(),
+            );
+            naive_csc_rowmaj(csc.view(), rhs.view(), ref_csc.view_mut());
+            assert!(
+                out_csc
+                    .iter()
+                    .zip(ref_csc.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "CSC mismatch at ncols={ncols}"
+            );
+        }
+
+        // Sliced outer view (non-zero indptr[0]) for both CSR and CSC.
+        let rhs12 = Array2::from_shape_fn((ninner, 12), |(r, c)| {
+            (r as f64) * 0.25 - (c as f64) * 0.125
+        });
+        let csr_slice = csr.slice_outer(3..14);
+        let mut out_s = Array2::<f64>::zeros((csr_slice.rows(), 12));
+        let mut ref_s = Array2::<f64>::zeros((csr_slice.rows(), 12));
+        super::csr_mulacc_dense_rowmaj(
+            csr_slice,
+            rhs12.view(),
+            out_s.view_mut(),
+        );
+        naive_csr_rowmaj(csr_slice, rhs12.view(), ref_s.view_mut());
+        assert!(out_s
+            .iter()
+            .zip(ref_s.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        let csc_slice = csc.slice_outer(2..15);
+        let rhs_sub = rhs12.slice(s![2..15, ..]);
+        let mut out_cs = Array2::<f64>::zeros((nrows, 12));
+        let mut ref_cs = Array2::<f64>::zeros((nrows, 12));
+        super::csc_mulacc_dense_rowmaj(csc_slice, rhs_sub, out_cs.view_mut());
+        naive_csc_rowmaj(csc_slice, rhs_sub, ref_cs.view_mut());
+        assert!(out_cs
+            .iter()
+            .zip(ref_cs.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn rowmaj_non_contiguous_strided_and_reversed_views() {
+        let csr = mat1();
+        let csc = csr.to_csc();
+        let big = Array2::from_shape_fn((10, 20), |(r, c)| {
+            ((r * 7 + c * 3 + 1) as f64) / 4.0
+        });
+        let rhs_strided = big.slice(s![..;2, ..;2]);
+        let rhs_reversed = big.slice(s![..;-2, ..;-2]);
+        let rhs_fortran = {
+            let mut a = Array2::zeros((5, 10).f());
+            a.assign(&rhs_strided);
+            a
+        };
+
+        for rhs in [rhs_strided, rhs_reversed, rhs_fortran.view()] {
+            let mut out_csr = Array2::<f64>::zeros((5, 10));
+            let mut ref_csr = Array2::<f64>::zeros((5, 10));
+            super::csr_mulacc_dense_rowmaj(csr.view(), rhs, out_csr.view_mut());
+            naive_csr_rowmaj(csr.view(), rhs, ref_csr.view_mut());
+            assert!(out_csr
+                .iter()
+                .zip(ref_csr.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+
+            let mut out_csc = Array2::<f64>::zeros((5, 10));
+            let mut ref_csc = Array2::<f64>::zeros((5, 10));
+            super::csc_mulacc_dense_rowmaj(csc.view(), rhs, out_csc.view_mut());
+            naive_csc_rowmaj(csc.view(), rhs, ref_csc.view_mut());
+            assert!(out_csc
+                .iter()
+                .zip(ref_csc.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+
+        // Non-contiguous output (Fortran layout) falls back cleanly.
+        let rhs_c = Array2::from_shape_fn((5, 10), |(r, c)| (r + c) as f64);
+        let mut out_f_csr = Array2::<f64>::zeros((5, 10).f());
+        let mut ref_f_csr = Array2::<f64>::zeros((5, 10));
+        super::csr_mulacc_dense_rowmaj(
+            csr.view(),
+            rhs_c.view(),
+            out_f_csr.view_mut(),
+        );
+        naive_csr_rowmaj(csr.view(), rhs_c.view(), ref_f_csr.view_mut());
+        assert_eq!(out_f_csr, ref_f_csr);
+
+        let mut out_f_csc = Array2::<f64>::zeros((5, 10).f());
+        let mut ref_f_csc = Array2::<f64>::zeros((5, 10));
+        super::csc_mulacc_dense_rowmaj(
+            csc.view(),
+            rhs_c.view(),
+            out_f_csc.view_mut(),
+        );
+        naive_csc_rowmaj(csc.view(), rhs_c.view(), ref_f_csc.view_mut());
+        assert_eq!(out_f_csc, ref_f_csc);
+    }
+
+    #[test]
+    fn rowmaj_u32_f32_and_custom_mul_acc_order() {
+        // u32 indices + f32 scalars
+        let csr_u32 = CsMatI::new(
+            (2, 6),
+            vec![0_u32, 5, 6],
+            vec![0_u32, 1, 2, 3, 5, 4],
+            vec![1.5_f32, -2.0, 0.5, 3.0, -1.0, 2.5],
+        );
+        let csc_u32 = csr_u32.to_csc();
+        let rhs_f32 = Array2::from_shape_fn((6, 10), |(r, c)| {
+            (r as f32) * 0.5 + (c as f32) * 0.25
+        });
+        let out_csr_f32 = &csr_u32 * &rhs_f32;
+        let out_csc_f32 = &csc_u32 * &rhs_f32;
+        assert_eq!(out_csr_f32, out_csc_f32);
+
+        // Order-sensitive non-Copy custom MulAcc verifies exact sequential order.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct TraceAcc(Vec<(i32, i32)>);
+
+        impl crate::MulAcc<i32, i32> for TraceAcc {
+            fn mul_acc(&mut self, a: &i32, b: &i32) {
+                self.0.push((*a, *b));
+            }
+        }
+
+        let csr_i = CsMat::new(
+            (2, 6),
+            vec![0, 5, 6],
+            vec![0, 1, 2, 3, 5, 4],
+            vec![10, 20, 30, 40, 50, 60],
+        );
+        let rhs_i = Array2::from_shape_fn((6, 9), |(r, c)| (r * 10 + c) as i32);
+        let mut out_trace = Array2::from_elem((2, 9), TraceAcc(Vec::new()));
+        super::csr_mulacc_dense_rowmaj(
+            csr_i.view(),
+            rhs_i.view(),
+            out_trace.view_mut(),
+        );
+        assert_eq!(
+            out_trace[[0, 3]].0,
+            vec![(10, 3), (20, 13), (30, 23), (40, 33), (50, 53)]
+        );
+        assert_eq!(out_trace[[1, 7]].0, vec![(60, 47)]);
+
+        let csc_i = csr_i.to_csc();
+        let mut out_trace_csc = Array2::from_elem((2, 9), TraceAcc(Vec::new()));
+        super::csc_mulacc_dense_rowmaj(
+            csc_i.view(),
+            rhs_i.view(),
+            out_trace_csc.view_mut(),
+        );
+        assert_eq!(out_trace, out_trace_csc);
+
+        // Empty matrices (0 rows / 0 cols)
+        let empty_csr = CsMat::<f64>::zero((0, 4));
+        let rhs_4x8 = Array2::<f64>::zeros((4, 8));
+        let mut out_0x8 = Array2::<f64>::zeros((0, 8));
+        super::csr_mulacc_dense_rowmaj(
+            empty_csr.view(),
+            rhs_4x8.view(),
+            out_0x8.view_mut(),
+        );
+        let empty_csc = CsMat::<f64>::zero((4, 0)).into_csc();
+        let rhs_0x8 = Array2::<f64>::zeros((0, 8));
+        let mut out_4x8 = Array2::<f64>::zeros((4, 8));
+        super::csc_mulacc_dense_rowmaj(
+            empty_csc.view(),
+            rhs_0x8.view(),
+            out_4x8.view_mut(),
+        );
     }
 }
